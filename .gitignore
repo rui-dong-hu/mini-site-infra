@@ -1,0 +1,13 @@
+# 本地生成物 —— 克隆后跑 ./scripts/run.sh 会全部重建, 不进仓库:
+#   ca/          整套 PKI(密钥!), 由 ca/gen-certs.sh 生成 (run.sh 第 3 步);
+#                只保留生成脚本本身。写法必须是 `ca/*` 而非 `ca/`: 整个目录
+#                被 ignore 时 git 不会下探, `!ca/gen-certs.sh` 无法复活里面的文件。
+ca/*
+!ca/gen-certs.sh
+#   data/        运行时 stamp (.shop-service.image-id)
+data/
+#   rendered conf gateway 配置是 run.sh 渲染出来的 (含集群节点 IP, 每次重建都会变)
+infra/compose/gateway/nginx/gateway.conf.rendered
+#   本地会话/工具产物
+.claude/
+.DS_Store

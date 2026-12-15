@@ -1,0 +1,95 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# ============================================================================
+# 整个机房(K8s)侧的声明式入口: 一条命令 `kubectl apply -k infra/k8s` 部署全部
+# ----------------------------------------------------------------------------
+# 为什么需要 kustomize 这层 patch:
+#   官方 kind provider 清单把 ingress-nginx-controller Service 写成
+#   `type: LoadBalancer`, 并靠 hostPort 80/443 直接占用节点端口。kind 没有
+#   外部负载均衡器, 所以 externalIP 永远 <none>, 外部访问完全依赖 hostPort。
+#   为了让"机房 Gateway 通过固定端口进入集群"可预测、可脚本化, 这里把它改成
+#   NodePort 并固定 nodePort=30080/30443:
+#     * NodePort 由 kube-proxy 在**每个节点 IP** 上做 DNAT, Gateway 只要拿到
+#       kind 节点在 shop-edge 网络里的 IP 就能进集群, 与真实 IDC 里
+#       LB/VIP + 固定 443 的角色等价;
+#     * hostPort 保持不动(官方清单自带), 于是 :443 和 :30443 都通, 演示时
+#       可以对比"节点原生端口"和"NodePort 端口"。
+# ============================================================================
+
+resources:
+  - vendor/ingress-nginx-kind.yaml   # 官方 kind provider 部署清单 (controller v1.15.1)
+  - 00-namespace.yaml                # shop namespace + NetworkPolicy 基线
+  - 10-shop-service.yaml             # Go 微服务 (2 副本) + Redis
+  - 30-ingress.yaml                  # 域名/TLS/路由规则
+
+# ---- ingress TLS Secret: 由 scripts/run.sh 创建, 不在这里生成 ----
+# 踩坑记录(值得知道的 kustomize 限制):
+#   secretGenerator.files 只接受**与 kustomization.yaml 同目录或更深层**的文件,
+#   引用 ../../ca/ingress.crt 会直接被拒:
+#     error: loading KV pairs: file sources: [...]: security;
+#            file '.../ca/ingress.crt' is not in or below '.../infra/k8s'
+#   这是 kustomize 的路径沙箱(防止清单模板读取仓库任意位置), 不能用 ../ 或 symlink 绕过。
+#   本 demo 的证书由 ca/gen-certs.sh 生成在仓库根的 ca/, 所以走下面两条路之一:
+#     a) run.sh 里 `kubectl create secret tls shop-ingress-tls --cert=... --key=...`
+#        (本仓库采用这个, 顺序: 先建 Secret 再 apply -k)
+#     b) 把证书复制进 infra/k8s/ 再用 secretGenerator (纯声明式, 但要管副本一致性)
+# 注意: Ingress 与 Secret 没有创建顺序依赖 —— Ingress 先建也行, ingress-nginx
+#   会在 Secret 出现后自动 reload 并重试, 只是在那之前 :30443 会用自签 fallback 证书。
+
+patches:
+  # (1) ingress Service: LoadBalancer -> 固定 NodePort
+  #
+  # 踩坑记录(这个坑很隐蔽, 值得知道): 一开始这里用的是 strategic-merge 风格的
+  # patch(写成完整对象, 只写要改的字段), 结果 `type: NodePort` 生效了,
+  # 但 `nodePort: 30080/30443` 被**静默丢弃**, 集群里变成随机端口
+  #   80:32540/TCP, 443:31659/TCP
+  # 现象是 Gateway 连 30443 直接 connection refused, 却看不出清单"写了却没生效"。
+  # 原因: kustomize v5 对 Service.spec.ports 这种带 patchMergeKey 的列表做合并时,
+  #       合并语义依赖 schema, 手写对象容易只保留 schema 认识的字段。
+  # 结论: 需要**精确控制列表内容**(固定 nodePort、替换端口数组)时, 用
+  #       RFC6902 JSON Patch(op/remove/replace), 它不做任何"智能合并", 你写什么就是什么。
+  - target:
+      kind: Service
+      name: ingress-nginx-controller
+      namespace: ingress-nginx
+    patch: |-
+      - op: replace
+        path: /spec/type
+        value: NodePort
+      - op: replace
+        path: /spec/ports
+        value:
+          - name: http
+            port: 80
+            protocol: TCP
+            targetPort: http
+            nodePort: 30080
+          - name: https
+            port: 443
+            protocol: TCP
+            targetPort: https
+            nodePort: 30443
+
+  # (2) ingress-nginx 全局配置: 信任上游(PoP/Gateway)传来的 XFF 头
+  #     默认情况下 ingress-nginx 会用"直连它的 TCP 源地址"(即 Gateway 的 IP)
+  #     覆盖 X-Forwarded-For, 于是 Pod 永远看不到真实客户端 IP。
+  #     开启 use-forwarded-headers 后, ingress 信任 Gateway 传来的 XFF/X-Real-IP,
+  #     把它们继续透传给 Pod —— 这是多级代理链路里"真实客户端 IP"的标准解法。
+  - target:
+      kind: ConfigMap
+      name: ingress-nginx-controller
+      namespace: ingress-nginx
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: ingress-nginx-controller
+        namespace: ingress-nginx
+      data:
+        use-forwarded-headers: "true"
+        # 说明性配置(默认值, 写出来便于理解):
+        #   compute-real-client-ip 需要配合 real-client-ip 白名单, 这里不用。
+        enable-ipv6: "false"
+        # 自定义头(X-CDN-Origin-Pull / X-Gateway / X-MTLS-Client-DN)无需
+        # 任何配置: nginx 默认就把所有请求头透传给后端, 因此 Pod 能直接读到。

@@ -1,0 +1,15 @@
+# ============================================================================
+# kind 集群配置  —  模拟"机房内的数据中心 K8s 集群"
+# ============================================================================
+# 设计:
+#   * 1 个 control-plane + 1 个 worker, 模拟最小多节点 DC。
+#   * ingress-nginx 以 NodePort 暴露: 30443(https) / 30080(http), 让机房
+#     Gateway 能跨 docker 网络直连集群节点 IP。
+#   * 启动脚本会把 kind 节点容器加入 `shop-edge` 网络, 使 PoP/Gateway 容器
+#     可以经 <node_ip>:30080 访问 ingress (真实 DC 中走 BGP/专线, 这里用
+#     同一 L2 网络等价模拟)。
+apiVersion: kind.x-k8s.io/v1alpha4
+kind: Cluster
+nodes:
+  - role: control-plane
+  - role: worker

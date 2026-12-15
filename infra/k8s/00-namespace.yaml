@@ -1,0 +1,24 @@
+# ============================================================================
+# K8s namespace + NetworkPolicy baseline for the shop datacenter
+# ============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    kubernetes.io/metadata.name: shop
+    app.kubernetes.io/part-of: shop-demo
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-allow-same-ns
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    # allow ingress-nginx + kube-proxy + our own gateway to reach the Pods
+    - {}
+# A real DC would be far tighter (per-app policies); this keeps the demo
+# functional while still showing the NetworkPolicy object.

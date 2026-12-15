@@ -1,0 +1,119 @@
+# ============================================================================
+# Machine-Room Gateway (机房入口 / Zero-Trust Border)  —  链路第 3 跳
+# ----------------------------------------------------------------------------
+# 定位: 机房唯一对外可见的入口, 也是"外网 <-> 内网"的信任边界。
+#   * 只接受**持有本机房 Root CA 签发的客户端证书**的连接 (mTLS / 零信任)。
+#     没有 PoP 身份的公网流量在这里连 TLS 握手都过不去 —— 业务代码根本不会被执行。
+#   * 向内: 用 HTTPS 访问集群 ingress-nginx, 并校验其证书。
+#   * 不发布任何宿主端口: 演示"机房入口不对公网开放"。
+#
+# __KIND_ORIGIN__ 由 scripts/run.sh 渲染成 kind 节点在 shop-edge 网络中的 IP。
+#
+# ---- 知识点: hostPort 与 NodePort 的区别(本 demo 曾在这里踩坑) ----
+#   官方 kind 清单其实同时给了两种暴露方式:
+#     * hostPort: 443  -> 直接占用"Pod 所在那台节点"的 443
+#     * Service       -> 官方写成 LoadBalancer(kind 没有外部 LB, EXTERNAL-IP 永远 <none>)
+#   hostPort 的致命局限: 它只在 **Pod 被调度的那台节点**上开端口。实测:
+#       172.19.0.2:443  通     # ingress Pod 恰好跑在 worker 上
+#       172.19.0.3:443  拒绝   # control-plane 上根本没有监听
+#   => 拿 hostPort 当机房入口, 等于把"入口地址"和"Pod 的调度位置"绑死:
+#      Pod 一旦被重新调度到别的节点, Gateway 立刻全线失效。真实机房不会这样设计。
+#   NodePort 由 kube-proxy 在**每一个节点 IP** 上做 DNAT
+#   (iptables 链 KUBE-NODEPORTS, 可在节点里 `iptables -t nat -L KUBE-NODEPORTS -n` 看到),
+#   与 Pod 跑在哪台机器无关 —— 这才是"机房侧固定入口"的正确模拟:
+#       Gateway -> <任意节点 IP>:30443 -> ingress-nginx -> Service -> Pod
+#   语义上等价于真实 IDC 里的 "Gateway -> 机房入口 LB VIP:443 -> 集群 ingress"。
+#   本 demo 用固定 NodePort 30443: 固定端口才能写进 Gateway 配置和防火墙规则。
+#   (为什么是 30443 而不是随机端口: 见 infra/k8s/kustomization.yaml 里的 JSON6902
+#    patch —— strategic-merge patch 会静默丢掉 nodePort, 这个坑也记录在那儿。)
+# ============================================================================
+worker_processes 2;
+error_log /var/log/nginx/error.log warn;
+pid       /var/run/nginx.pid;
+
+events { worker_connections 4096; }
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+    sendfile      on;
+
+    # 机房侧日志: 记录 mTLS 校验结果 + 客户端证书 DN + cipher, 便于审计
+    log_format gwlog '$remote_addr [$time_local] "$request" $status '
+                     'mtls=$ssl_client_verify cipher=$ssl_cipher proto=$ssl_protocol '
+                     'client_dn="$ssl_client_s_dn" xrid=$http_x_request_id';
+    access_log /var/log/nginx/access.log gwlog;
+
+    client_max_body_size 16m;
+
+    server {
+        # 机房入口在标准 443 上等待 CDN —— 与真实机房"专线对端只允许访问 443"一致
+        listen 443 ssl;
+        server_name gateway.shop.local;
+
+        # ---- ① 机房自己的服务端证书 (出示给 PoP) ----
+        ssl_certificate         /etc/nginx/certs/gateway.crt;
+        ssl_certificate_key     /etc/nginx/certs/gateway.key;
+        ssl_protocols           TLSv1.2 TLSv1.3;
+        ssl_ciphers             HIGH:!aNULL:!MD5;
+        ssl_prefer_server_ciphers on;
+
+        # ---- ② 强制要求客户端证书 (这就是"零信任"的落地点) ----
+        # ssl_client_certificate 提供"允许用哪些 CA 验证客户端"的信任链;
+        # ssl_verify_client on  => 客户端必须出示证书, 且必须能被上面的 CA 链验证通过
+        #                         (nginx 在 TLS 握手阶段就要证书)。
+        # 缺证书时: nginx 在握手里发 "certificate required" 告警并拒绝请求。
+        ssl_client_certificate  /etc/nginx/certs/root-ca.crt;
+        ssl_trusted_certificate /etc/nginx/certs/root-ca.crt;   # 会话票据/OCSP 的信任锚
+        ssl_verify_client       on;
+        ssl_verify_depth        2;      # leaf <- Root CA, 深度 2 足够
+
+        # 把"谁进来了"暴露出去, 便于 demo 证明 mTLS 生效
+        add_header X-Gateway-MTLS "active"     always;
+        add_header X-Gateway-Verify $ssl_client_verify always;
+        add_header X-Client-DN    $ssl_client_s_dn     always;
+
+        # ---- ③ 向内转发到 K8s ingress (HTTPS, 校验 ingress 证书) ----
+        location / {
+            proxy_pass https://__KIND_ORIGIN__:30443;
+
+            proxy_ssl_trusted_certificate /etc/nginx/certs/root-ca.crt;
+            proxy_ssl_verify              on;
+            proxy_ssl_verify_depth        2;
+            proxy_ssl_server_name         on;
+            proxy_ssl_name                api.shop.local;   # SNI 必须匹配 ingress 证书 SAN
+            proxy_ssl_protocols           TLSv1.2 TLSv1.3;
+
+            proxy_http_version 1.1;
+            # Host 改写: 集群 Ingress 按 host=api.shop.local 匹配路由
+            proxy_set_header Host              api.shop.local;
+            proxy_set_header X-Forwarded-For    $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto  https;
+            proxy_set_header X-Real-IP          $remote_addr;
+            # 把 PoP 的身份继续往里传, Pod 能看到"是哪个 CDN 客户端进的机房"
+            proxy_set_header X-Request-ID       $request_id;
+            proxy_set_header X-Gateway          "DC-Gateway-cn-north-1";
+            proxy_set_header X-MTLS-Client-DN   $ssl_client_s_dn;
+
+            proxy_connect_timeout 3s;
+            proxy_read_timeout    30s;
+        }
+
+        # ---- ④ 机房自检端点 (仍需 mTLS, 但不进集群) ----
+        # 知识点(nginx 特有的"反直觉"规则): add_header 是**层层覆盖**而不是层层继承 ——
+        #   一旦某个 location 里出现了自己的 add_header, 它就**不再继承** server 级的
+        #   add_header。所以这里必须把 3 个 mTLS 审计头重述一遍, 否则 /gateway/healthz
+        #   的响应里看不到 X-Gateway-Verify / X-Client-DN。
+        # 另一处细节: Content-Type 不要用 add_header 设, 要用 default_type。
+        #   `return 200 "..."` 的响应类型默认取 default_type(这里是 http 块的
+        #   application/octet-stream), 若再 add_header Content-Type 会出现**两条**
+        #   Content-Type(实测 octet-stream + json 并存)。default_type 只写一条, 正确。
+        location = /gateway/healthz {
+            default_type application/json;
+            return 200 '{"gateway":"DC-Gateway-cn-north-1","mtls":"required","mode":"zero-trust"}\n';
+            add_header X-Gateway-MTLS "active"          always;
+            add_header X-Gateway-Verify $ssl_client_verify always;
+            add_header X-Client-DN    $ssl_client_s_dn     always;
+        }
+    }
+}

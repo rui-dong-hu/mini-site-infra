@@ -1,0 +1,55 @@
+# ============================================================================
+# Ingress  —  机房内部的"七层入口路由 + TLS 终止点"
+# ----------------------------------------------------------------------------
+# 谁在调用它: 只有机房 Gateway (它把 Host 改成 api.shop.local, SNI 也用它)。
+# 因此 api.shop.local 是一个**内部域名**: 浏览器/公网永远看不到它, 这也正是
+# 真实架构里 origin 域名不外露的做法。
+#
+# TLS 链路 (每一跳都有证书, 这是本 demo 的硬要求):
+#   浏览器 --[pop-edge.crt: www.shop.localhost]--> PoP
+#   PoP    --[gateway.crt: gateway.shop.local + pop-client.crt 双向]--> Gateway
+#   Gateway--[ingress.crt: api.shop.local]--> ingress-nginx (:30443 NodePort)
+#   ingress--[HTTP]----------------------------------> shop-service Pod (:8080)
+#   ↑ 最后一跳是 HTTP: 集群内网(mTLS 可选, 生产上常配 service mesh / mTLS ingress)
+# ============================================================================
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop-api
+  namespace: shop
+  labels:
+    app.kubernetes.io/part-of: shop-demo
+  annotations:
+    # --- 关键知识点: 为什么这里没有 configuration-snippet? ---
+    # ingress-nginx v1.9+ 默认 allow-snippet-annotations=false, 任何
+    # configuration-snippet 都会被拒绝并记录 warning(防注入)。
+    # 而 nginx 本身默认就把**所有**请求头透传给后端, 所以 PoP/Gateway 注入的
+    # X-CDN-Origin-Pull / X-Gateway / X-MTLS-Client-DN / X-Request-ID 无需
+    # 任何 snippet 就能到达 Pod —— 不需要为了"传头"去打开 snippet 这个口子。
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - api.shop.local
+      secretName: shop-ingress-tls   # 由 kustomization 的 secretGenerator 生成
+  rules:
+    - host: api.shop.local
+      http:
+        paths:
+          # 机房内部 API 的统一前缀; Prefix 匹配 → /api/v1/... 全部进 shop-service
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: shop-service
+                port:
+                  number: 80
+          # 探针/健康检查与站点索引也走同一个后端(便于 Gateway 做健康探测)
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: shop-service
+                port:
+                  number: 80

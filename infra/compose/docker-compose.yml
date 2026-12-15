@@ -1,0 +1,88 @@
+# ============================================================================
+# docker-compose.yml  —  边缘层: PoP + 机房 Gateway
+# ----------------------------------------------------------------------------
+# 完整链路:
+#   浏览器 --HTTPS--> PoP(宿主 8443) --mTLS--> Gateway(容器网络内 443)
+#                    --HTTPS--> kind 节点:30443(NodePort) --> ingress --> Pod
+#                    ^ 静态资源在 PoP 本地应答, 完全不回源
+#
+# 网络模型:
+#   * 容器网络 `shop-edge` = 模拟"CDN 与机房之间的专线/对等链路"。
+#   * scripts/run.sh 先把每个 kind 节点容器 connect 进该网络, 于是 Gateway
+#     能用 <node_ip>:30443 (NodePort) 进入集群 —— 与真实 IDC 里 Gateway 通过
+#     专线访问机房 LB VIP 等价。
+#   * Gateway 故意不 publish 任何宿主端口: 演示"机房入口不对公网开放",
+#     只有已经在专线里的 PoP 能连到它。
+# ============================================================================
+services:
+  pop:
+    image: nginx:1.27-alpine
+    container_name: shop-pop
+    restart: unless-stopped
+    # 知识点: compose 会按依赖顺序创建/重建服务。声明这个依赖有两个好处:
+    #   1) --force-recreate 时 gateway 先起, PoP 起来时机房 DNS 记录已经在
+    #      (虽然 pop.conf 已改用运行时解析, 这一层顺序保证让首次请求也不 502)
+    #   2) `docker compose up` 不会在机房入口缺失时先开放公网入口
+    depends_on:
+      gateway:
+        condition: service_started
+    # nginx 的 worker_connections 4096 需要足够的文件描述符, 否则日志里会有
+    #   [warn] 4096 worker_connections exceed open file resource limit: 1024
+    # 边缘节点每个请求要占 2 个 fd(客户端 + 上游), 这里显式抬高 ulimit。
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    ports:
+      - "8443:8443"        # 唯一的公网入口: 127.0.0.1:8443 -> PoP
+    volumes:
+      - ./pop/nginx/pop.conf:/etc/nginx/nginx.conf:ro
+      # 回源公共片段(被 nginx.conf 里两个 location include)。单独挂载而不是塞进
+      # nginx.conf: 让"源站策略"只有一份定义, 各路由只差 TTL。
+      - ./pop/nginx/proxy-api.conf:/etc/nginx/proxy-api.conf:ro
+      - ../../ca:/etc/nginx/certs:ro
+      - ../../src/web:/usr/share/nginx/html:ro   # 边缘节点本地"已分发"的静态内容
+      - pop-cache:/var/cache/nginx/edge          # 回源结果落盘的边缘缓存
+    networks: [edge]
+    healthcheck:
+      # 用 nginx 自己的配置检查(不依赖外部端口), 配置错误会立刻反映为 unhealthy
+      test: ["CMD", "nginx", "-t"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "2" }
+
+  gateway:
+    image: nginx:1.27-alpine
+    container_name: shop-gateway
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    # 无 ports —— 机房 Gateway 不对外发布, 只有 PoP 能连它
+    volumes:
+      - ./gateway/nginx/gateway.conf.rendered:/etc/nginx/nginx.conf:ro
+      - ../../ca:/etc/nginx/certs:ro
+    networks: [edge]
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "2" }
+
+volumes:
+  pop-cache:
+
+networks:
+  edge:
+    name: shop-edge
+    # external: shop-edge 由 scripts/run.sh 创建(run.sh 需要它先存在, 才能把
+    # kind 节点 connect 进来)。声明 external 也顺便消除 compose 的
+    # "network shop-edge was found but has no label" 警告。
+    external: true

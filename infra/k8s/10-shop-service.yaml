@@ -1,0 +1,130 @@
+# ============================================================================
+# shop-service  —  演示动态 API 的 K8s 服务 (2 副本)
+# ============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-service
+  namespace: shop
+  labels:
+    app: shop-service
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: shop-service
+  template:
+    metadata:
+      labels:
+        app: shop-service
+      annotations:
+        # 方便 kubectl 描述时看到版本
+        prometheus.io/scrape: "true"
+    spec:
+      # 把 PoP/Gateway 传来的链路头带给 Pod，让 Pod 知道自己是"被 CDN 调用的"
+      containers:
+        - name: shop
+          # 由构建脚本生成并推送
+          image: shop-service:local
+          imagePullPolicy: Never
+          env:
+            - name: PORT
+              value: "8080"
+            - name: DC_NAME
+              value: "shop-dc-1 (cn-north-1)"
+            - name: REDIS_ADDR
+              value: "redis.shop.svc.cluster.local:6379"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-service
+  namespace: shop
+spec:
+  selector:
+    app: shop-service
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+# ---------------------------------------------------------------------------
+# Redis Service
+# 踩坑记录: 这里最初写成 `clusterIP: None`(headless)。headless 的 DNS 记录来自
+#   EndpointSlice —— 也就是"当前有哪些 Ready 的 Pod"。redis Pod 还没 Ready 时,
+#   shop-service 去解析 redis.shop.svc.cluster.local 会拿到 NXDOMAIN/空答案:
+#     [init] redis ... unavailable: dial tcp: lookup redis...: no such host
+#   headless 的意义是"让客户端自己拿到 Pod IP 列表"(给需要直连每个 Pod 的场景,
+#   典型是 StatefulSet + 分片客户端)。本 demo 只有一个 redis 副本, 要的是
+#   "一个稳定 VIP + kube-proxy 转发", 所以用普通 ClusterIP: 解析结果是一个
+#   固定虚拟 IP, 与 redis Pod 是否刚起来无关, 启动竞态消失。
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: shop
+  labels:
+    app: redis
+spec:
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: 6379
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: shop
+  labels:
+    app: redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            tcpSocket:
+              port: 6379
+            initialDelaySeconds: 2
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 128Mi
